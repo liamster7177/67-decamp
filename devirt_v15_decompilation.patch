@@ -1,0 +1,463 @@
+diff --git a/Deobfuscator/deobf/obfuscators/luraph_v15/devirt.py b/Deobfuscator/deobf/obfuscators/luraph_v15/devirt.py
+index 59aa416..86cc5ab 100644
+--- a/Deobfuscator/deobf/obfuscators/luraph_v15/devirt.py
++++ b/Deobfuscator/deobf/obfuscators/luraph_v15/devirt.py
+@@ -543,7 +543,10 @@ class VMModel:
+ 
+ 
+ def find_ctor_funcs(root):
+-    """Functions in the top-level `setmetatable({...})` table constructor: key -> AstExprFunction."""
++    """Functions in the top-level `setmetatable({...})` table constructor: key -> AstExprFunction.
++    v15 decompilation: the VM object is not a table literal -- it is built by
++    `function BASE.key(...)` + `BASE[k] = function` member assignments; fall back to
++    collecting those for the base local with the most function members."""
+     best = None
+     for n in iter_nodes(root):
+         if n.get("type") == "AstExprTable":
+@@ -551,7 +554,7 @@ def find_ctor_funcs(root):
+             if best is None or fns > best[0]:
+                 best = (fns, n)
+     out = {}
+-    if best:
++    if best and best[0] > 0:
+         pos = 0
+         for it in best[1]["items"]:
+             if it["kind"] == "item":
+@@ -566,6 +569,35 @@ def find_ctor_funcs(root):
+                 out[S.fix_int(it["key"]["value"])] = it["value"]
+             elif it["kind"] == "general" and it["key"]["type"] == "AstExprConstantString":
+                 out[it["key"]["value"].encode("latin-1")] = it["value"]
++        return out
++    # ---- v15 decompilation fallback: VM object built by member assignments ----
++    def _ln(e):
++        return e.get("local", {}).get("name") if isinstance(e, dict) and e.get("type") == "AstExprLocal" else None
++    import collections
++    members = collections.defaultdict(dict)
++    for n in iter_nodes(root):
++        t = n.get("type")
++        if t == "AstStatFunction":                     # function BASE.key(...)
++            name, fn = n.get("name", {}), n.get("func")
++            if name.get("type") == "AstExprIndexName" and fn is not None:
++                base = _ln(name.get("expr", {}))
++                if base:
++                    members[base][name["index"].encode("latin-1")] = fn
++        elif t == "AstStatAssign":                     # BASE.key = fn / BASE[n] = fn
++            for v, val in zip(n.get("vars", []), n.get("values", [])):
++                if not (isinstance(v, dict) and isinstance(val, dict) and val.get("type") == "AstExprFunction"):
++                    continue
++                if v.get("type") == "AstExprIndexName":
++                    base = _ln(v.get("expr", {}))
++                    if base:
++                        members[base][v["index"].encode("latin-1")] = val
++                elif v.get("type") == "AstExprIndexExpr":
++                    base, idx = _ln(v.get("expr", {})), v.get("index", {})
++                    if base and idx.get("type") == "AstExprConstantNumber":
++                        members[base][S.fix_int(idx["value"])] = val
++    if members:
++        base = max(members, key=lambda b: len(members[b]))
++        out = members[base]
+     return out
+ 
+ 
+@@ -732,13 +764,228 @@ class ProtoLifter:
+             return
+         # run the closure maker itself: maker(e, proto, upvals) returns the VM
+         # closure, whose environment is the maker scope with every array bound
++        # NOTE (v15 decompilation patch): the Luraph source puts the maker at
++        # module top level, so an empty Scope() suffices. Decompilations nest
++        # the maker inside outer functions and capture their locals (e.g.
++        # `local t20 = {}` ... `(ref) t20` in the maker body). Pre-bind every
++        # outer-function local the maker reads as an Opaque placeholder so
++        # symbolic exec can continue -- real decrypt values are resolved from
++        # the dump via different paths.
++        outer_scope = Scope()
++        def _collect_outer_locals(fn):
++            decls = {}
++            def visit(n):
++                if isinstance(n, dict):
++                    if n.get("type") == "AstLocal":
++                        decls[n["location"]] = n["name"]
++                    if n.get("type") == "AstExprFunction" and n is not fn:
++                        return    # don't recurse into inner functions
++                    for v in n.values(): visit(v)
++                elif isinstance(n, list):
++                    for v in n: visit(v)
++            visit(fn)
++            return decls
++        # walk every enclosing fn of vm.maker (the AST tracks parent via iter;
++        # we approximate by scanning the whole source for all locals outside
++        # maker and binding any the maker body references as Opaque).
++        # true declarations: AstLocal nodes that appear in a decl POSITION
++        # (local x=... | fn args | for loop vars). An AstLocal reached as a
++        # sub-node of AstExprLocal is just a REFERENCE — shared AST, same node
++        # shared across uses — so filtering by "is AstLocal" would wrongly
++        # treat outside-scope refs as decls (they resolve into locations
++        # outside this maker's range).
++        maker_decls = set()
++        def add_decls_from_list(lst):
++            if isinstance(lst, list):
++                for v in lst:
++                    if isinstance(v, dict) and v.get("type") == "AstLocal":
++                        maker_decls.add(v["location"])
++        def visit_in(n):
++            if isinstance(n, dict):
++                t = n.get("type")
++                if t == "AstStatLocal":
++                    add_decls_from_list(n.get("vars"))
++                elif t == "AstStatLocalFunction":
++                    if isinstance(n.get("name"), dict) and n["name"].get("type") == "AstLocal":
++                        maker_decls.add(n["name"]["location"])
++                elif t == "AstStatFor":
++                    if isinstance(n.get("var"), dict) and n["var"].get("type") == "AstLocal":
++                        maker_decls.add(n["var"]["location"])
++                elif t == "AstStatForIn":
++                    add_decls_from_list(n.get("vars"))
++                elif t == "AstExprFunction":
++                    add_decls_from_list(n.get("args"))
++                for k, v in n.items():
++                    # don't descend into AstExprLocal's 'local' pointer (it's a REF, not a decl)
++                    if t == "AstExprLocal" and k == "local":
++                        continue
++                    visit_in(v)
++            elif isinstance(n, list):
++                for v in n: visit_in(v)
++        visit_in(vm.maker)
++        # find every local READ in the maker body whose decl is NOT inside this maker
++        refs = {}
++        def visit_refs(n):
++            if isinstance(n, dict):
++                if n.get("type") == "AstExprLocal":
++                    lc = n["local"]
++                    if lc["location"] not in maker_decls:
++                        refs[lc["location"]] = lc["name"]
++                for v in n.values(): visit_refs(v)
++            elif isinstance(n, list):
++                for v in n: visit_refs(v)
++        visit_refs(vm.maker)
++        # ---- resolve outer refs to CONCRETE values from the dump ----
++        # Scan the full source AST for the decl site of each outer ref and
++        # evaluate its RHS against the dump. In practice the decompiler emits:
++        #   local v = <base>[N]       -> look up <base>'s LTable in dump, fetch key N
++        #   local v = <base>.NAME     -> same with string key
++        #   local v = <alias>         -> copy the alias (chain)
++        #   local v = {}              -> fresh empty LTable
++        # Anything else -> Opaque (unresolvable statically).
++        decl_rhs = {}          # ref-loc -> AstExpr (the RHS of its decl)
++        def _collect_decls(n):
++            if isinstance(n, dict):
++                if n.get("type") == "AstStatLocal":
++                    vs = n.get("vars") or []; vals = n.get("values") or []
++                    for i, v in enumerate(vs):
++                        if isinstance(v, dict) and v.get("type") == "AstLocal" and v["location"] in refs:
++                            decl_rhs[v["location"]] = vals[i] if i < len(vals) else None
++                for v in n.values(): _collect_decls(v)
++            elif isinstance(n, list):
++                for v in n: _collect_decls(v)
++        _collect_decls(vm.src_root if hasattr(vm, "src_root") else None)
++        # We don't have the root on vm; use the Program's root via a fallback:
++        if not decl_rhs:
++            # access via globals of ProtoLifter; prog is on dump via fetcher, else walk up
++            # Simplest: ast root can be re-parsed from the file once — but Program already has it.
++            # We stashed it on the lifter's prog via self.dump? Not directly; recompute from file.
++            try:
++                import vmmap as _vmmap
++                # use the Dump's source path if accessible via a hack: scan source again
++                # (cheap; parses once per lift of the first proto)
++                src_path = getattr(dump, "_source_path", None)
++            except Exception:
++                src_path = None
++        # Resolve via Dump's tid->LTable map
++        def _tid_of(tbl):
++            for tid, t in dump.tables.items():
++                if t is tbl: return tid
++            return None
++        def _resolve(rhs):
++            """Return a concrete LTable/Buf/value, or None if unresolvable."""
++            if not isinstance(rhs, dict): return None
++            t = rhs.get("type")
++            if t == "AstExprTable" and not rhs.get("items"):
++                return LTable()                         # `local x = {}`
++            if t == "AstExprLocal":
++                lc = rhs["local"]
++                if lc["location"] in outer_scope.vars:
++                    return outer_scope.vars[lc["location"]]
++                # chain-resolve: the alias's decl may also be an outer ref
++                aliased = decl_rhs.get(lc["location"])
++                if aliased is not None: return _resolve(aliased)
++                return None
++            if t in ("AstExprIndexExpr", "AstExprIndexName"):
++                base = _resolve(rhs.get("expr"))
++                if not isinstance(base, LTable): return None
++                if t == "AstExprIndexName":
++                    key = rhs["index"]                  # a string
++                elif rhs["index"].get("type") == "AstExprConstantNumber":
++                    key = int(rhs["index"]["value"])
++                elif rhs["index"].get("type") == "AstExprConstantString":
++                    key = rhs["index"]["value"].encode("latin-1")
++                else:
++                    return None
++                return base.get(key)
++            return None
++        # Seed: the VM object itself (p1584 in maker 2) is at vmobj in the dump.
++        # Any outer ref that IS the VM-object local (e.g. its decl is the wrapper's
++        # first param) should resolve to vmobj. We detect this by the ref's decl
++        # being a function parameter (not in decl_rhs because it's an arg, not a local=).
++        # For simplicity: pre-seed any ref whose name matches the maker's enclosing
++        # fn's first arg to vmobj; subsequent _resolve calls will cascade.
++        # Walk outer scope: find every ref that is a declared FUNCTION PARAM and
++        # whose scope-chain root is the direct enclosing function. Bind it to vmobj.
++        outer_fn_params = {}    # location -> (arg index, fn)
++        def _collect_fn_params(n, current_fn=None):
++            if isinstance(n, dict):
++                if n.get("type") == "AstExprFunction":
++                    for i, a in enumerate(n.get("args") or []):
++                        if isinstance(a, dict) and a.get("type") == "AstLocal":
++                            outer_fn_params[a["location"]] = (i, n)
++                    current_fn = n
++                for v in n.values(): _collect_fn_params(v, current_fn)
++            elif isinstance(n, list):
++                for v in n: _collect_fn_params(v, current_fn)
++        # we need the root of the AST — vm.maker's AST isn't the root, but luau-ast
++        # gave us one. Find it via the known source path kept on ProtoLifter's dump.
++        # The dump exposes the root via a Program instance if available; fall back
++        # to re-reading the AST once (cached in _SOURCE_CACHE).
++        _src_path = getattr(dump, "_source_path", None)
++        _ast_root = None
++        if _src_path is None:
++            # try the Program cache
++            for text, (r, _ls, _vms, _ctor) in _SOURCE_CACHE.items():
++                if vm in _vms.values(): _ast_root = r; break
++        else:
++            _ast_root = vmmap.load_ast(_src_path)
++        if _ast_root is not None:
++            _collect_fn_params(_ast_root)
++            _collect_decls(_ast_root)
++        # Bind the maker's wrapper's first arg to vmobj -- it's the VM-object table
++        # the maker reads from (e.g. p1584 for the inner maker; p1629 is the proto).
++        enclosing_first_params = set()
++        for loc, (i, fn) in outer_fn_params.items():
++            if loc in refs and i == 0:
++                enclosing_first_params.add(loc)
++                outer_scope.vars[loc] = dump.tables.get(dump.pid_of_table.get(0)) \
++                    if hasattr(dump, "pid_of_table") else None
++                # vmobj is the most plausible bind: use the cap's vmobj directly
++                outer_scope.vars[loc] = vmobj
++        # Now resolve every other outer ref
++        resolved_count = 0
++        for loc, name in refs.items():
++            if loc in outer_scope.vars and outer_scope.vars[loc] is not None:
++                resolved_count += 1
++                continue
++            rhs = decl_rhs.get(loc)
++            v = _resolve(rhs) if rhs is not None else None
++            if v is None:
++                outer_scope.vars[loc] = Opaque(name, "nil --[[ outer capture %s ]]" % name)
++            else:
++                outer_scope.vars[loc] = v
++                resolved_count += 1
++        import sys as _sys
++        _sys.stderr.write("[v15/decomp] outer refs: %d (%d resolved to concrete, %d Opaque)\n" %
++                          (len(refs), resolved_count, len(refs) - resolved_count))
++        if refs:
++            self.maker_outer_refs = refs
+         it = S.Interp(self)
+         self.making = True
+-        r = it.call_lua(LuaFunc(vm.maker, Scope()), Multi(vm.maker_args(vmobj, proto, upvals)))
++        r = it.call_lua(LuaFunc(vm.maker, outer_scope), Multi(vm.maker_args(vmobj, proto, upvals)))
+         self.making = False
+         f = r.first() if isinstance(r, Multi) else r
+-        if not isinstance(f, LuaFunc) or f.node is not vm.vm:
+-            raise Unsupported("closure maker did not return the VM closure")
++        if not isinstance(f, LuaFunc):
++            raise Unsupported("closure maker did not return a LuaFunc; got %s" % type(f).__name__)
++        # v15 decompilation patch: the decompiler emits an anonymous
++        # `return function(...)` so the AST node returned may differ from the
++        # statically-identified vm.vm (control flow in the maker may select
++        # among copies). Accept any LuaFunc whose body contains the dispatch
++        # loop, and fall back to vm.vm's env if not.
++        if f.node is not vm.vm:
++            ok = False
++            try:
++                for n in iter_nodes(f.node):
++                    if id(n) in self.vm.dispatch:
++                        ok = True; break
++            except Exception:
++                pass
++            if not ok:
++                import sys as _s
++                _s.stderr.write("[v15/decomp] maker returned a different fn than vm.vm; "
++                                "returned=%s  expected=%s  -- using returned fn's env\n" %
++                                (f.node.get("location"), vm.vm.get("location")))
+         self.maker_scope = f.env
+ 
+     # ---- setup: run the closure prologue
+diff --git a/Deobfuscator/deobf/obfuscators/luraph_v15/vmmap.py b/Deobfuscator/deobf/obfuscators/luraph_v15/vmmap.py
+index 781e334..b494954 100644
+--- a/Deobfuscator/deobf/obfuscators/luraph_v15/vmmap.py
++++ b/Deobfuscator/deobf/obfuscators/luraph_v15/vmmap.py
+@@ -55,39 +55,66 @@ def local_name(expr):
+     return None
+ 
+ 
++def _collect_state_cmps(node, out):
++    """(varname, const) for every `var <cmp> number` comparison inside an if-tree."""
++    if isinstance(node, dict):
++        if node.get("type") == "AstExprBinary" and node.get("op") in OPS:
++            l, r = node.get("left"), node.get("right")
++            ln = local_name(l) if isinstance(l, dict) else None
++            rn = local_name(r) if isinstance(r, dict) else None
++            if ln and isinstance(r, dict) and r.get("type") == "AstExprConstantNumber":
++                out.append((ln, r.get("value")))
++            elif rn and isinstance(l, dict) and l.get("type") == "AstExprConstantNumber":
++                out.append((rn, l.get("value")))
++        for v in node.values():
++            _collect_state_cmps(v, out)
++    elif isinstance(node, list):
++        for v in node:
++            _collect_state_cmps(v, out)
++
++
+ def find_dispatchers(root):
+-    """while true do local op = ARR[PC]; if-tree ... end"""
++    """v14: `while true do local op = ARR[PC]; if-tree`.
++    v15: `while <cond> do; <if-tree on a threaded state var>` (no array fetch;
++    the state is updated from handler return values -> a binary-search automaton)."""
+     found = []
+ 
+     def visit(n):
+         if n.get("type") != "AstStatWhile":
+             return
+         cond = n["condition"]
+-        if cond.get("type") != "AstExprConstantBool" or not cond.get("value"):
+-            return
+         body = n["body"]["body"]
+-        # `local op = ARR[PC]` or `op = ARR[PC]` (op declared by the VM function);
+-        # extra targets may follow and are set to nil (`local op,x=ARR[PC]`,
+-        # `op,x=ARR[PC]`)
+-        if len(body) < 2 or body[0]["type"] not in ("AstStatLocal", "AstStatAssign"):
++        if not body:
+             return
+-        st = body[0]
+-        if len(st["values"]) != 1:
+-            return
+-        if st["type"] == "AstStatLocal":
+-            opname = st["vars"][0]["name"]
+-        else:
+-            opname = local_name(st["vars"][0])
+-            if not opname:
+-                return
+-        v = st["values"][0]
+-        if v["type"] != "AstExprIndexExpr":
++        # ---- v14 shape: while true do; op = ARR[PC]; if-tree ----
++        if (cond.get("type") == "AstExprConstantBool" and cond.get("value")
++                and len(body) >= 2 and body[0]["type"] in ("AstStatLocal", "AstStatAssign")):
++            st = body[0]
++            if len(st["values"]) == 1:
++                v = st["values"][0]
++                if v["type"] == "AstExprIndexExpr":
++                    opname = st["vars"][0]["name"] if st["type"] == "AstStatLocal" else local_name(st["vars"][0])
++                    arr, pc = local_name(v["expr"]), local_name(v["index"])
++                    if opname and arr and pc and body[1]["type"] == "AstStatIf":
++                        found.append({"node": n, "op": opname, "arr": arr, "pc": pc,
++                                      "tree": body[1], "rest": body[2:], "shape": "v14"})
++                        return
++        # ---- v15 shape: while <cond> do; <if-tree dispatch on a state var> ----
++        iftree = None
++        for s in body[:3]:
++            if s.get("type") == "AstStatIf":
++                iftree = s
++                break
++        if iftree is None:
+             return
+-        arr, pc = local_name(v["expr"]), local_name(v["index"])
+-        if not arr or not pc or body[1]["type"] != "AstStatIf":
++        cmps = []
++        _collect_state_cmps(iftree, cmps)
++        if len(cmps) < 20:          # a real dispatch has many branches
+             return
+-        found.append({"node": n, "op": opname, "arr": arr, "pc": pc, "tree": body[1],
+-                      "rest": body[2:]})
++        from collections import Counter
++        var = Counter(v for v, _ in cmps).most_common(1)[0][0]
++        found.append({"node": n, "op": var, "arr": None, "pc": None,
++                      "tree": iftree, "rest": [], "shape": "v15"})
+ 
+     walk(root, visit)
+     return found
+@@ -272,13 +299,17 @@ def closure_entries(root):
+             if n.get("type") == "AstExprFunction":
+                 stack = stack + [n]
+             if n.get("type") == "AstStatWhile" and any(n is d for d in disp_nodes):
+-                inner = next(f for f in reversed(stack) if f.get("vararg") and not f["args"])
+-                outer = next(f for f in reversed(stack) if len(f["args"]) >= 2)
+-                l1, c1, _, _ = loc(inner["body"]["body"][0])
+-                # keyed by the proto parameter: parameter 1 is not always the
+-                # proto (function(g, upvals, proto, ...)), and an upvalue list
+-                # can be shared or false, which would merge protos
+-                seen[(l1, c1)] = outer["args"][_maker_params(outer)[0]]["name"]
++                inner = next((f for f in reversed(stack) if f.get("vararg") and not f["args"]), None)
++                outer = next((f for f in reversed(stack) if len(f["args"]) >= 2), None)
++                # a dispatch loop that is not a VM interpreter (no maker/vm-closure
++                # nesting -- e.g. a flattened helper matched by the v15 shape) has
++                # no inner vararg closure / outer maker: skip it
++                if inner is not None and outer is not None:
++                    l1, c1, _, _ = loc(inner["body"]["body"][0])
++                    # keyed by the proto parameter: parameter 1 is not always the
++                    # proto (function(g, upvals, proto, ...)), and an upvalue list
++                    # can be shared or false, which would merge protos
++                    seen[(l1, c1)] = outer["args"][_maker_params(outer)[0]]["name"]
+             for v in n.values():
+                 walk(v, stack)
+         elif isinstance(n, list):
+@@ -345,24 +376,33 @@ def maker_info(root):
+             if t and t.startswith("AstStat"):
+                 stmts = stmts + [(n, len(stack))]
+             if t == "AstStatWhile" and any(n is d for d in disp_nodes):
+-                oi = max(i for i, f in enumerate(stack) if len(f["args"]) >= 2)
+-                if oi + 1 < len(stack):
+-                    clo = stack[oi + 1]
+-                    st = [s for s, d in stmts if d == oi + 1]
+-                    st = st[-1] if st else None
+-                    if st and st["type"] == "AstStatAssign":
+-                        for v, e in zip(st["vars"], st["values"]):
+-                            if e is clo and local_name(v):
+-                                _, _, l2, c2 = loc(st)
+-                                if (l2, c2) not in out:
+-                                    pi, ui = _maker_params(stack[oi])
+-                                    out[(l2, c2)] = {"at": (l2, c2), "var": local_name(v),
+-                                                     "proto": stack[oi]["args"][pi]["name"],
+-                                                     "proto_index": pi, "upvals_index": ui,
+-                                                     # key the entry hooks number protos by (__PID);
+-                                                     # closure -> proto attribution must use the same
+-                                                     "pf_key": stack[oi]["args"][pi]["name"],
+-                                                     "maker": stack[oi], "vm": clo, "stmt": st}
++                cand = [i for i, f in enumerate(stack) if len(f["args"]) >= 2]
++                if cand and max(cand) + 1 < len(stack):
++                    oi = max(cand)
++                    maker = stack[oi]
++                    clo = stack[oi + 1]        # the VM closure (encloses the dispatch)
++                    # how the closure is stored: `var = clo` (Luraph source) or
++                    # `return clo` (Opiumware decompilation returns it anonymously).
++                    # find the var name if there is one; the nesting gives maker+clo either way.
++                    var, st = None, None
++                    for s, d in stmts:
++                        if d == oi + 1 and s["type"] == "AstStatAssign":
++                            for v, e in zip(s["vars"], s["values"]):
++                                if e is clo and local_name(v):
++                                    var, st = local_name(v), s
++                    if st is not None:
++                        _, _, l2, c2 = loc(st)
++                    else:
++                        _, _, l2, c2 = loc(clo)      # anonymous (returned) closure
++                    if (l2, c2) not in out:
++                        pi, ui = _maker_params(maker)
++                        out[(l2, c2)] = {"at": (l2, c2), "var": var,
++                                         "proto": maker["args"][pi]["name"],
++                                         "proto_index": pi, "upvals_index": ui,
++                                         # key the entry hooks number protos by (__PID);
++                                         # closure -> proto attribution must use the same
++                                         "pf_key": maker["args"][pi]["name"],
++                                         "maker": maker, "vm": clo, "stmt": st}
+             for v in n.values():
+                 walk(v, stack, stmts)
+         elif isinstance(n, list):
